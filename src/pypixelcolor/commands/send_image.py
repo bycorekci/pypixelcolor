@@ -3,7 +3,6 @@ import binascii
 from pathlib import Path
 from typing import Optional, Union
 from PIL import Image, ImageSequence
-from PIL.Image import Palette
 from enum import Enum
 from io import BytesIO
 from ..lib.transport.send_plan import SendPlan, Window
@@ -154,6 +153,19 @@ def _resize_and_fit_image(img: Image.Image, target_width: int, target_height: in
     return new_img
 
 
+def _quantize_frames_shared_palette(frames: list) -> tuple:
+    """Convert RGB frames to 'P' mode using a single palette shared by all frames.
+
+    Returns the converted frames and the shared palette as flat RGB bytes.
+    """
+    width, height = frames[0].size
+    sheet = Image.new('RGB', (width, height * len(frames)))
+    for index, frame in enumerate(frames):
+        sheet.paste(frame, (0, index * height))
+    reference = sheet.quantize(colors=256)
+    return [frame.quantize(palette=reference) for frame in frames], reference.getpalette()
+
+
 def _resize_image(file_bytes: bytes, is_gif: bool, target_width: int, target_height: int, fit_mode: ResizeMethod = ResizeMethod.CROP) -> bytes:
     """Resize image to target dimensions while preserving aspect ratio (with center crop or fit).
     
@@ -216,10 +228,7 @@ def _resize_image(file_bytes: bytes, is_gif: bool, target_width: int, target_hei
             else:
                 processed = flattened
 
-            # Convert to palette mode ('P') for GIF compatibility
-            pframe = processed.convert('P', palette=Palette.ADAPTIVE, colors=256)
-
-            frames.append(pframe)
+            frames.append(processed.convert('RGB'))
 
             # Prefer per-frame info, fallback to global img.info
             durations.append(f.info.get('duration', img.info.get('duration', 100)))
@@ -227,6 +236,11 @@ def _resize_image(file_bytes: bytes, is_gif: bool, target_width: int, target_hei
 
         frame_count = len(frames)
         logger.debug(f"Processing {frame_count} frames for animated GIF")
+
+        # Quantize every frame to one shared palette so the output has a single
+        # global colour table and no per-frame local tables (some firmwares fail
+        # to decode local tables larger than the global one).
+        frames, shared_palette = _quantize_frames_shared_palette(frames)
 
         durations = [int(d) for d in durations]
         disposal_methods = [int(d) for d in disposal_methods]
@@ -250,6 +264,7 @@ def _resize_image(file_bytes: bytes, is_gif: bool, target_width: int, target_hei
             loop=img.info.get('loop', 0),
             disposal=disposal_arg,
             optimize=False,
+            palette=shared_palette,
         )
         
         # Size
